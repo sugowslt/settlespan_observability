@@ -3,6 +3,8 @@ package com.sugowslt.backendobservabilitylab
 import org.hamcrest.Matchers.containsString
 import org.hamcrest.Matchers.not
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.ValueSource
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc
 import org.springframework.boot.test.context.SpringBootTest
@@ -10,14 +12,71 @@ import org.springframework.http.MediaType
 import org.springframework.test.web.servlet.MockMvc
 import org.springframework.test.web.servlet.get
 import org.springframework.test.web.servlet.post
+import kotlin.test.assertEquals
 import kotlin.test.assertNotEquals
+import kotlin.test.assertTrue
 
 @SpringBootTest
 @AutoConfigureMockMvc
 class OpsEventControllerTest {
-
     @Autowired
     private lateinit var mockMvc: MockMvc
+
+    @ParameterizedTest
+    @ValueSource(strings = ["", "{", """{"eventType":"invalid-secret"}""", """{"eventType":"x","payload":"invalid-secret","delayMs":"wrong"}"""])
+    fun `invalid request bodies are client errors without echoing payloads`(body: String) {
+        mockMvc.post("/api/v1/ops/events") {
+            contentType = MediaType.APPLICATION_JSON
+            content = body
+            header("X-Trace-Id", "trace-bad-body")
+        }.andExpect {
+            status { isBadRequest() }
+            header { string("X-Trace-Id", "trace-bad-body") }
+            jsonPath("$.status") { value(400) }
+            jsonPath("$.errorCode") { value("INVALID_REQUEST_BODY") }
+            jsonPath("$.traceId") { value("trace-bad-body") }
+            content { string(not(containsString("invalid-secret"))) }
+        }
+    }
+
+    @Test
+    fun `unsupported method and media type retain HTTP semantics`() {
+        mockMvc.get("/api/v1/ops/events").andExpect {
+            status { isMethodNotAllowed() }
+            header { string("Allow", containsString("POST")) }
+            jsonPath("$.status") { value(405) }
+        }
+        mockMvc.post("/api/v1/ops/events") {
+            contentType = MediaType.TEXT_PLAIN
+            content = "not json"
+        }.andExpect {
+            status { isUnsupportedMediaType() }
+            jsonPath("$.status") { value(415) }
+        }
+    }
+
+    @Test
+    fun `malformed normal request increments the 400 counter not the 5xx counter`() {
+        val before = normalCounts()
+        mockMvc.post("/api/v1/ops/events") {
+            contentType = MediaType.APPLICATION_JSON
+            content = "{"
+        }.andExpect { status { isBadRequest() } }
+        val after = normalCounts()
+        assertTrue(after.containsKey("400"))
+        assertEquals(before.getOrDefault("400", 0.0) + 1, after["400"])
+        assertEquals(before.filterKeys { it.startsWith("5") }, after.filterKeys { it.startsWith("5") })
+    }
+
+    private fun normalCounts(): Map<String, Double> {
+        val response = mockMvc.get("/actuator/prometheus").andExpect { status { isOk() } }.andReturn().response
+        return response.contentAsString.lineSequence()
+            .filter { it.startsWith("http_server_requests_seconds_count{") }
+            .filter { it.contains("uri=\"/api/v1/ops/events\"") && it.contains("traffic_type=\"normal\"") }
+            .filter { it.contains("method=\"POST\"") }
+            .groupBy { it.substringAfter("status=\"").substringBefore('"') }
+            .mapValues { (_, samples) -> samples.sumOf { it.substringAfter("} ").toDouble() } }
+    }
 
     @Test
     fun `publish 정상 요청시 accepted 응답`() {
