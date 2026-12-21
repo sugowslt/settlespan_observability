@@ -21,76 +21,90 @@ if ([string]::IsNullOrWhiteSpace($OutFile)) {
     $OutFile = Join-Path $projectRoot "week2-drill-result.json"
 }
 
-function Invoke-FireAndForget {
+if ($PollSec -lt 1 -or $QueryTimeoutSec -lt 1 -or $LatencyConcurrency -lt 1 -or $ErrorConcurrency -lt 1) {
+    throw "Poll and timeout seconds and both worker counts must be positive."
+}
+
+. (Join-Path $scriptRoot "drill-observations.ps1")
+
+function Wait-ConditionTrue {
+    param([string]$Query)
+
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($sw.Elapsed.TotalSeconds -lt $QueryTimeoutSec) {
+        $remaining = $QueryTimeoutSec - $sw.Elapsed.TotalSeconds
+        $timeout = [int][math]::Max(1, [math]::Min(5, [math]::Ceiling($remaining)))
+        try {
+            $positive = Test-ConditionPositive -PrometheusUrl $PrometheusUrl -Query $Query -RequestTimeoutSec $timeout
+        }
+        catch [System.Net.WebException], [System.Net.Http.HttpRequestException], [System.TimeoutException], [System.OperationCanceledException], [System.IO.InvalidDataException] {
+            Write-Warning "Prometheus query failed. No detection time was recorded."
+            return $null
+        }
+        if ($sw.Elapsed.TotalSeconds -ge $QueryTimeoutSec) { break }
+        if ($positive) { return [math]::Round($sw.Elapsed.TotalSeconds, 2) }
+        $remainingMs = [math]::Ceiling(($QueryTimeoutSec - $sw.Elapsed.TotalSeconds) * 1000)
+        if ($remainingMs -gt 0) { Start-Sleep -Milliseconds ([int][math]::Min($PollSec * 1000.0, $remainingMs)) }
+    }
+    return -1
+}
+
+function Invoke-DrillStage {
     param(
         [int]$Seconds,
         [int]$Concurrency,
         [string]$Mode,
-        [int]$DelayMs = 0,
-        [bool]$ForceError = $false
+        [int]$DelayMs,
+        [bool]$ForceError,
+        [string]$Query
     )
 
+    $workerTimeouts = Get-DrillHttpTimeouts 10
     $jobs = @()
-    for ($worker = 1; $worker -le $Concurrency; $worker++) {
-        $jobs += Start-Job -ScriptBlock {
-            param($Seconds, $BaseUrl, $Worker, $Mode, $DelayMs, $ForceError)
-            $endAt = [DateTime]::UtcNow.AddSeconds($Seconds)
-            while ([DateTime]::UtcNow -lt $endAt) {
-                $bodyObj = @{
-                    eventType = if ($Mode -eq "LATENCY") { "LATENCY_DRILL" } else { "ERROR_DRILL" }
-                    payload = "drill-payload-$Worker"
-                    delayMs = $DelayMs
-                    forceError = $ForceError
+    try {
+        for ($worker = 1; $worker -le $Concurrency; $worker++) {
+            $jobs += Start-Job -ScriptBlock {
+                param($Seconds, $BaseUrl, $Worker, $Mode, $DelayMs, $ForceError, $HttpTimeouts)
+                $endAt = [DateTime]::UtcNow.AddSeconds($Seconds)
+                while ([DateTime]::UtcNow -lt $endAt) {
+                    $bodyObj = @{
+                        eventType = if ($Mode -eq "LATENCY") { "LATENCY_DRILL" } else { "ERROR_DRILL" }
+                        payload = "drill-payload-$Worker"
+                        delayMs = $DelayMs
+                        forceError = $ForceError
+                    }
+                    $body = $bodyObj | ConvertTo-Json -Compress
+                    try {
+                        $headers = @{ "X-Traffic-Type" = "drill" }
+                        Invoke-RestMethod -Uri "$BaseUrl/api/v1/ops/events" -Method Post -ContentType "application/json" -Headers $headers -Body $body @HttpTimeouts | Out-Null
+                    }
+                    catch {
+                    }
                 }
-                $body = $bodyObj | ConvertTo-Json -Compress
-                try {
-                    $headers = @{ "X-Traffic-Type" = "drill" }
-                    Invoke-RestMethod -Uri "$BaseUrl/api/v1/ops/events" -Method Post -ContentType "application/json" -Headers $headers -Body $body -TimeoutSec 10 | Out-Null
-                }
-                catch {
-                }
-            }
-        } -ArgumentList $Seconds, $BaseUrl, $worker, $Mode, $DelayMs, $ForceError
-    }
-
-    return $jobs
-}
-
-function Wait-ConditionTrue {
-    param(
-        [string]$PrometheusUrl,
-        [string]$Query,
-        [int]$TimeoutSec = 300,
-        [int]$PollSec = 5
-    )
-
-    $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    while ($sw.Elapsed.TotalSeconds -lt $TimeoutSec) {
-        $encodedQuery = [System.Uri]::EscapeDataString($Query)
-        $url = "$PrometheusUrl/api/v1/query?query=$encodedQuery"
-        $resp = Invoke-RestMethod -Uri $url -Method Get
-        $result = @($resp.data.result)
-        if ($result.Count -gt 0) {
-            $v = [double]$result[0].value[1]
-            if ($v -gt 0) {
-                return [math]::Round($sw.Elapsed.TotalSeconds, 2)
-            }
+            } -ArgumentList $Seconds, $BaseUrl, $worker, $Mode, $DelayMs, $ForceError, $workerTimeouts
         }
-        Start-Sleep -Seconds $PollSec
+        $secondsToDetect = Wait-ConditionTrue -Query $Query
+        if ($null -ne $secondsToDetect -and $secondsToDetect -ge 0) {
+            $finished = @(Wait-Job -Job $jobs -Timeout ($Seconds + 15) | Where-Object { $null -ne $_ })
+            if ($finished.Count -ne $jobs.Count) {
+                Write-Warning "Not all $Mode workers finished within the stage budget. Discarding detection time."
+                return $null
+            }
+            Receive-Job -Job $jobs | Out-Null
+        }
+        return $secondsToDetect
     }
-
-    return -1
+    finally {
+        # Only this stage's handles, including a partially created worker set.
+        if ($jobs.Count -gt 0) { Remove-Job -Job $jobs -Force | Out-Null }
+    }
 }
 
 $scenarios = @()
 
 Write-Host "[Scenario A] Latency spike drill"
 $latencyQuery = "histogram_quantile(0.95, sum by (le) (rate(http_server_requests_seconds_bucket{uri='/api/v1/ops/events',method='POST',traffic_type='drill'}[1m]))) > 0.25"
-$latencyJobs = Invoke-FireAndForget -Seconds $LatencySeconds -Concurrency $LatencyConcurrency -Mode "LATENCY" -DelayMs $LatencyDelayMs -ForceError $false
-$latencyTtd = Wait-ConditionTrue -PrometheusUrl $PrometheusUrl -Query $latencyQuery -TimeoutSec $QueryTimeoutSec -PollSec $PollSec
-Wait-Job -Job $latencyJobs | Out-Null
-$latencyJobs | Receive-Job | Out-Null
-$latencyJobs | Remove-Job -Force | Out-Null
+$latencyTtd = Invoke-DrillStage -Seconds $LatencySeconds -Concurrency $LatencyConcurrency -Mode "LATENCY" -DelayMs $LatencyDelayMs -ForceError $false -Query $latencyQuery
 
 $scenarios += [pscustomobject]@{
     scenario = "latency-spike"
@@ -98,15 +112,16 @@ $scenarios += [pscustomobject]@{
     ttdSeconds = $latencyTtd
 }
 
-Start-Sleep -Seconds 10
-
-Write-Host "[Scenario B] Error spike drill"
-$errorQuery = "(sum(rate(http_server_requests_seconds_count{uri='/api/v1/ops/events',method='POST',traffic_type='drill',status=~'5..'}[1m])) / clamp_min(sum(rate(http_server_requests_seconds_count{uri='/api/v1/ops/events',method='POST',traffic_type='drill'}[1m])), 0.001)) > 0.02"
-$errorJobs = Invoke-FireAndForget -Seconds $ErrorSeconds -Concurrency $ErrorConcurrency -Mode "ERROR" -DelayMs $ErrorDelayMs -ForceError $true
-$errorTtd = Wait-ConditionTrue -PrometheusUrl $PrometheusUrl -Query $errorQuery -TimeoutSec $QueryTimeoutSec -PollSec $PollSec
-Wait-Job -Job $errorJobs | Out-Null
-$errorJobs | Receive-Job | Out-Null
-$errorJobs | Remove-Job -Force | Out-Null
+$errorTtd = $null
+if ($null -ne $latencyTtd) {
+    Start-Sleep -Seconds 10
+    Write-Host "[Scenario B] Error spike drill"
+    $errorQuery = "(sum(rate(http_server_requests_seconds_count{uri='/api/v1/ops/events',method='POST',traffic_type='drill',status=~'5..'}[1m])) / clamp_min(sum(rate(http_server_requests_seconds_count{uri='/api/v1/ops/events',method='POST',traffic_type='drill'}[1m])), 0.001)) > 0.02"
+    $errorTtd = Invoke-DrillStage -Seconds $ErrorSeconds -Concurrency $ErrorConcurrency -Mode "ERROR" -DelayMs $ErrorDelayMs -ForceError $true -Query $errorQuery
+}
+else {
+    Write-Warning "Skipping the error spike because the latency stage could not be measured."
+}
 
 $scenarios += [pscustomobject]@{
     scenario = "error-spike"

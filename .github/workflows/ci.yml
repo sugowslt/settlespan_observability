@@ -14,4 +14,14 @@ jobs:
           distribution: temurin
           java-version: 17
           cache: gradle
-      - run: cd app && ./gradlew build -x test --warning-mode none
+      - run: cd app && ./gradlew build --warning-mode none
+      - name: Check drill aggregation without generating traffic
+        shell: pwsh
+        run: |
+          ./scripts/test-drill-observations.ps1
+          ./scripts/test-drill-worker-lifecycle.ps1
+      - name: Test Prometheus alert rules
+        run: >
+          docker run --rm --network none --read-only --tmpfs /tmp:rw,nosuid,nodev,size=48m
+          --mount "type=bind,source=$PWD/prometheus,target=/rules,readonly"
+          -w /rules --entrypoint /bin/promtool prom/prometheus:v3.13.3 test rules alerts.test.yml

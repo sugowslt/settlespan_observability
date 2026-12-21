@@ -40,80 +40,11 @@ if (-not (Test-Path $week2Script)) {
     throw "Missing script: $week2Script"
 }
 
-function Get-Median {
-    param([double[]]$Values)
-    $sorted = $Values | Sort-Object
-    $count = $sorted.Count
-    if ($count -eq 0) { return -1 }
-    if ($count % 2 -eq 1) {
-        return [math]::Round($sorted[[int][math]::Floor($count / 2)], 2)
-    }
-    $left = $sorted[($count / 2) - 1]
-    $right = $sorted[$count / 2]
-    return [math]::Round((($left + $right) / 2.0), 2)
+if ($BaselineTimeoutSec -lt 1 -or $PollSec -lt 1) {
+    throw "BaselineTimeoutSec and PollSec must be positive."
 }
 
-function Test-ConditionPositive {
-    param(
-        [string]$PrometheusUrl,
-        [string]$Query
-    )
-
-    $encodedQuery = [System.Uri]::EscapeDataString($Query)
-    $url = "$PrometheusUrl/api/v1/query?query=$encodedQuery"
-    $resp = Invoke-RestMethod -Uri $url -Method Get
-    $result = @($resp.data.result)
-    if ($result.Count -eq 0) {
-        return $false
-    }
-
-    $value = [double]$result[0].value[1]
-    return ($value -gt 0)
-}
-
-function Wait-BaselineRecovery {
-    param(
-        [string]$PrometheusUrl,
-        [string[]]$Queries,
-        [int]$TimeoutSec,
-        [int]$PollSec,
-        [int]$StablePolls
-    )
-
-    $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    $stableCount = 0
-
-    while ($sw.Elapsed.TotalSeconds -lt $TimeoutSec) {
-        $allClear = $true
-
-        foreach ($q in $Queries) {
-            if (Test-ConditionPositive -PrometheusUrl $PrometheusUrl -Query $q) {
-                $allClear = $false
-                break
-            }
-        }
-
-        if ($allClear) {
-            $stableCount++
-            if ($stableCount -ge $StablePolls) {
-                return [pscustomobject]@{
-                    recovered = $true
-                    waitedSeconds = [math]::Round($sw.Elapsed.TotalSeconds, 2)
-                }
-            }
-        }
-        else {
-            $stableCount = 0
-        }
-
-        Start-Sleep -Seconds $PollSec
-    }
-
-    return [pscustomobject]@{
-        recovered = $false
-        waitedSeconds = [math]::Round($sw.Elapsed.TotalSeconds, 2)
-    }
-}
+. (Join-Path $scriptRoot "drill-observations.ps1")
 
 $results = @()
 
@@ -135,11 +66,11 @@ for ($i = 1; $i -le $Runs; $i++) {
 
     $baseline = Wait-BaselineRecovery -PrometheusUrl $PrometheusUrl -Queries @($latencyQuery, $errorQuery) -TimeoutSec $BaselineTimeoutSec -PollSec $PollSec -StablePolls $BaselineStablePolls
     if (-not $baseline.recovered) {
-        Write-Warning "Baseline not fully recovered within ${BaselineTimeoutSec}s. Continuing run $i."
+        Write-Warning "No verified baseline within ${BaselineTimeoutSec}s. Skipping run $i."
+        $results += New-DrillRun -Run $i -Baseline $baseline
+        continue
     }
-    else {
-        Write-Host "[Week3 Drill] Baseline recovered in $($baseline.waitedSeconds)s"
-    }
+    Write-Host "[Week3 Drill] Baseline recovered in $($baseline.waitedSeconds)s"
 
     & $week2Script -BaseUrl $BaseUrl -PrometheusUrl $PrometheusUrl -OutFile $runOutFile `
         -LatencySeconds $LatencySeconds -LatencyConcurrency $LatencyConcurrency -LatencyDelayMs $LatencyDelayMs `
@@ -151,22 +82,12 @@ for ($i = 1; $i -le $Runs; $i++) {
     }
 
     $json = Get-Content -Path $runOutFile -Raw | ConvertFrom-Json
-    $latency = ($json.scenarios | Where-Object { $_.scenario -eq "latency-spike" } | Select-Object -First 1)
-    $error = ($json.scenarios | Where-Object { $_.scenario -eq "error-spike" } | Select-Object -First 1)
-
-    $results += [pscustomobject]@{
-        run = $i
-        measuredAt = $json.measuredAt
-        baselineRecovered = [bool]$baseline.recovered
-        baselineWaitSeconds = [double]$baseline.waitedSeconds
-        latencyTtdSeconds = [double]$latency.ttdSeconds
-        errorTtdSeconds = [double]$error.ttdSeconds
-        source = $runOutFile
-    }
+    $results += New-DrillRun -Run $i -Baseline $baseline -Report $json -Source $runOutFile
 }
 
-$latencyValues = @($results | ForEach-Object { [double]$_.latencyTtdSeconds })
-$errorValues = @($results | ForEach-Object { [double]$_.errorTtdSeconds })
+$latency = Get-DrillMetric -Results $results -Field "latencyTtdSeconds"
+$errors = Get-DrillMetric -Results $results -Field "errorTtdSeconds"
+$completed = @($results | Where-Object { $_.status -eq "complete" }).Count
 
 $summary = [pscustomobject]@{
     measuredAt = (Get-Date).ToString("o")
@@ -177,8 +98,12 @@ $summary = [pscustomobject]@{
         baselineStablePolls = $BaselineStablePolls
         gapSeconds = $GapSeconds
     }
-    latencyMedianTtdSeconds = Get-Median -Values $latencyValues
-    errorMedianTtdSeconds = Get-Median -Values $errorValues
+    complete = $completed -eq $Runs
+    completedRuns = $completed
+    latencySamples = $latency.count
+    errorSamples = $errors.count
+    latencyMedianTtdSeconds = $latency.median
+    errorMedianTtdSeconds = $errors.median
     runResults = $results
 }
 
@@ -187,5 +112,10 @@ $summary | ConvertTo-Json -Depth 8 | Set-Content -Path $summaryFile -Encoding UT
 
 Write-Host "Saved summary: $summaryFile"
 $results | Format-Table -AutoSize | Out-String | Write-Host
-Write-Host ("Latency median TTD: {0}s" -f $summary.latencyMedianTtdSeconds)
-Write-Host ("Error median TTD: {0}s" -f $summary.errorMedianTtdSeconds)
+foreach ($measurement in @{ Latency = $latency; Error = $errors }.GetEnumerator()) {
+    $value = if ($null -eq $measurement.Value.median) { "n/a" } else { "$($measurement.Value.median)s" }
+    Write-Host "$($measurement.Key) median TTD: $value ($($measurement.Value.count) valid samples)"
+}
+if (-not $summary.complete) {
+    throw "Incomplete drill series: $completed of $Runs runs completed. See $summaryFile."
+}

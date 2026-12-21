@@ -10,7 +10,7 @@ Spring Actuator·Prometheus·Grafana로 요청을 추적하고, 경보가 언제
 | 응답 지연과 오류 추이 | Prometheus 지표와 Grafana 대시보드 |
 | 경보가 평상시에도 울리는지 | 드릴과 정상 요청을 `traffic_type`으로 분리해 비교 |
 
-> 로컬 드릴에서는 지연을 발생시켜 경보를 확인하고, 트래픽을 정상으로 돌린 뒤 기준선으로 복귀하는지 확인합니다.
+> 일반 요청과 실험 요청을 구분합니다. 경보는 일반 요청의 지연과 오류율을 기준으로 울립니다. 실험에서는 지연이나 오류를 발생시킨 뒤 지표가 기준을 넘기까지 걸린 시간(TTD)을 측정합니다.
 
 ## 무엇을 해결했나
 
@@ -19,9 +19,11 @@ Spring Actuator·Prometheus·Grafana로 요청을 추적하고, 경보가 언제
 - Prometheus 수집 + Grafana 대시보드 자동 프로비저닝
 - alert rule 설정 및 반복 드릴
 - `X-Traffic-Type` 기반 `traffic_type` 라벨 분리
-- 정상 구간 false positive 점검: 0건
+- [기존 정상 요청 실험](normal-traffic-false-positive-report.md): 180초 동안 30회 확인한 결과 지연·오류율 경보 0건
 
-드릴 트래픽이 운영 지표를 오염시키면 알림 튜닝 자체가 의미가 없어진다고 생각해서, traffic 분리부터 먼저 적용했어요.
+잘못된 JSON을 서버 오류로 처리하면 5xx 비율이 실제보다 높아집니다. 요청 본문이 비었거나 형식이 잘못되면 `400`을 반환하고, 서버 내부 오류는 `500`으로 구분합니다. 테스트에서 HTTP 응답과 Prometheus 요청 건수를 함께 확인합니다.
+
+`Project3AppDown`은 수집에 실패하거나 수집 대상 전체가 1분 동안 보이지 않으면 울립니다. 이 경보만으로 앱이 종료됐다고 단정할 수는 없습니다.
 
 ## 기술 스택
 
@@ -62,6 +64,17 @@ Grafana에는 Prometheus 데이터소스와 `Backend Observability` 대시보드
 cd app
 ./gradlew test
 ```
+
+아래 명령은 저장소 루트에서 실행합니다. 앱에 부하를 주거나 실행 중인 경보 설정을 바꾸지 않습니다.
+
+```powershell
+pwsh -File scripts/test-drill-observations.ps1
+pwsh -File scripts/test-drill-worker-lifecycle.ps1
+cd prometheus
+promtool test rules alerts.test.yml
+```
+
+반복 실험은 Prometheus가 최근 45초 이내에 앱 지표를 수집했고, 이전 실험의 지연·오류율이 기준을 넘지 않을 때만 시작합니다. 기준선을 확인하지 못한 회차는 건너뜁니다. 정해진 시간 안에 기준을 넘지 않으면 `-1`, 지표 조회에 실패하거나 부하를 생성한 워커가 제한 시간 내에 끝나지 않으면 `null`을 기록합니다. 둘 다 중앙값에서 제외하고 유효한 측정값이 지표별로 3건 미만이면 중앙값을 `null`로 남깁니다. 한 회차라도 끝나지 않으면 결과에 `complete: false`를 기록하고 실패로 종료합니다.
 
 ## clone만 해도 바로 보기
 
