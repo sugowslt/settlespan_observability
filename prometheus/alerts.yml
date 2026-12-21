@@ -20,10 +20,10 @@ groups:
           description: "5xx error rate is above 2% for 2m"
 
       - alert: Project3AppDown
-        expr: up{job="project3-app"} == 0
+        expr: (up{job="project3-app"} == 0) or absent(up{job="project3-app"})
         for: 1m
         labels:
           severity: critical
         annotations:
-          summary: "Project3 app target is down"
-          description: "Prometheus target project3-app is down for 1m"
+          summary: "Project3 app scrape unavailable"
+          description: "Prometheus has failed to scrape project3-app or has no target data for 1m"
