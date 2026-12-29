@@ -1,29 +1,47 @@
-# Observability Lab
+# settlespan_observability
 
-Spring Actuator·Prometheus·Grafana로 요청을 추적하고, 경보가 언제 울리고 언제 해제되는지 확인한 로컬 관측 실습입니다.
+[SettleSpan](https://github.com/sugowslt/SettleSpan)의 관측 서비스입니다. 실험 API에 지연과 오류를 발생시켜 어떤 요청이 경보에 포함되는지, 기준선을 회복한 뒤 같은 실험을 반복할 수 있는지 확인합니다.
 
-[로컬 실행](#실행-방법) · [테스트](#테스트) · [프로젝트 둘러보기](viewer.html)
+결제·정산 원장의 누락을 찾는 [대사 모니터](https://github.com/sugowslt/SettleSpan/blob/main/scripts/settlement-monitor.mjs)는 상위 저장소에서 실행합니다. 이 서비스의 지연 측정값은 결제 API의 응답 시간이 아닙니다.
 
-| 보고 싶은 것 | 확인하는 곳 |
-| --- | --- |
-| 실패한 요청의 경로 | `X-Trace-Id`와 구조화 로그 |
-| 응답 지연과 오류 추이 | Prometheus 지표와 Grafana 대시보드 |
-| 경보가 평상시에도 울리는지 | 드릴과 정상 요청을 `traffic_type`으로 분리해 비교 |
+[경보 기준](#경보-기준) · [실행 방법](#실행-방법) · [테스트](#테스트) · [시연 화면](viewer.html)
 
-> 일반 요청과 실험 요청을 구분합니다. 경보는 일반 요청의 지연과 오류율을 기준으로 울립니다. 실험에서는 지연이나 오류를 발생시킨 뒤 지표가 기준을 넘기까지 걸린 시간(TTD)을 측정합니다.
+## 요청 한 건을 추적하는 방법
 
-## 무엇을 해결했나
+```mermaid
+flowchart TD
+    Req["POST /api/v1/ops/events"] --> Trace["TraceIdFilter · 요청 ID"]
+    Trace --> Ops["OpsEventController"]
+    Ops -->|입력 오류 또는 서버 예외| Handler["GlobalExceptionHandler"]
+    Handler --> Error["오류 응답 · traceId"]
+    Req -->|"X-Traffic-Type"| Tags["TrafficTypeObservationConfig"]
+    Tags --> Metrics["Micrometer · 요청 시간과 상태 코드"]
+    Ops --> Metrics
+    Handler --> Metrics
+    Metrics --> Endpoint["Actuator · /actuator/prometheus"]
+    P["Prometheus"] -->|수집| Endpoint
+    G["Grafana"] -->|조회| P
+    P -->|"일반 요청의 p95와 5xx 비율"| Rule["지연·오류 경보"]
+    P -->|"수집 실패 또는 대상 부재"| Down["수집 상태 경보"]
+```
 
-- `X-Trace-Id` 기반 요청 추적
-- 구조화 로그 + 표준 에러 응답
-- Prometheus 수집 + Grafana 대시보드 자동 프로비저닝
-- alert rule 설정 및 반복 드릴
-- `X-Traffic-Type` 기반 `traffic_type` 라벨 분리
-- [기존 정상 요청 실험](normal-traffic-false-positive-report.md): 180초 동안 30회 확인한 결과 지연·오류율 경보 0건
+`X-Trace-Id`로 실패한 요청의 응답과 로그를 연결합니다. 지표에는 개별 요청 ID 대신 [트래픽 구분 설정](app/src/main/kotlin/com/sugowslt/backendobservabilitylab/config/TrafficTypeObservationConfig.kt)이 읽은 `X-Traffic-Type`을 사용합니다. 실험 요청을 일반 요청과 함께 집계하면 실험만으로도 장애 경보가 울릴 수 있기 때문입니다.
 
-잘못된 JSON을 서버 오류로 처리하면 5xx 비율이 실제보다 높아집니다. 요청 본문이 비었거나 형식이 잘못되면 `400`을 반환하고, 서버 내부 오류는 `500`으로 구분합니다. 테스트에서 HTTP 응답과 Prometheus 요청 건수를 함께 확인합니다.
+## 경보 기준
 
-`Project3AppDown`은 수집에 실패하거나 수집 대상 전체가 1분 동안 보이지 않으면 울립니다. 이 경보만으로 앱이 종료됐다고 단정할 수는 없습니다.
+[Prometheus 규칙](prometheus/alerts.yml)은 `POST /api/v1/ops/events`의 일반 요청만 지연과 오류율 계산에 포함합니다.
+
+| 경보 | 조건 | 지속 시간 |
+| --- | --- | --- |
+| 지연 | 최근 2분의 p95가 250ms 초과 | 2분 |
+| 오류 | 최근 2분의 5xx 비율이 2% 초과 | 2분 |
+| 수집 불가 | 수집 실패 또는 대상 지표 부재 | 1분 |
+
+수집 실패만으로 앱이 종료됐다고 단정할 수 없습니다. 잘못된 JSON이나 빈 요청 본문은 400으로 응답해 서버 오류율에서 제외합니다. [컨트롤러 테스트](app/src/test/kotlin/com/sugowslt/backendobservabilitylab/OpsEventControllerTest.kt)는 HTTP 상태와 지표 건수를 함께 확인합니다.
+
+## 임계값을 넘은 시점과 실제 경보의 차이
+
+[기존 반복 실험 3회](week4-drill-series-result.json)에서 지표가 처음 기준을 넘기까지 걸린 시간의 중앙값은 지연 10초, 오류 15.02초였습니다. 경보의 지속 조건 2분은 포함하지 않습니다. [일반 요청 실험](normal-traffic-false-positive-report.md)에서는 180초 동안 30번 확인했을 때 지연·오류율 경보가 없었습니다. 이 결과만으로 다른 부하에서도 오탐이 없다고 판단할 수는 없습니다.
 
 ## 기술 스택
 
@@ -48,6 +66,8 @@ cd app
 
 ### 관측 스택 실행
 
+별도 터미널에서 저장소 루트로 이동합니다.
+
 ```bash
 docker compose up -d
 ```
@@ -56,9 +76,11 @@ docker compose up -d
 - Prometheus: `http://localhost:19090`
 - Grafana: `http://localhost:13000` (`admin/admin`)
 
-Grafana에는 Prometheus 데이터소스와 `Backend Observability` 대시보드가 자동으로 등록됩니다.
+Grafana에는 Prometheus 데이터소스와 `SettleSpan Observability` 대시보드가 자동으로 등록됩니다.
 
-### 테스트
+## 테스트
+
+저장소 루트에서 실행합니다.
 
 ```bash
 cd app
@@ -76,18 +98,8 @@ promtool test rules alerts.test.yml
 
 반복 실험은 Prometheus가 최근 45초 이내에 앱 지표를 수집했고, 이전 실험의 지연·오류율이 기준을 넘지 않을 때만 시작합니다. 기준선을 확인하지 못한 회차는 건너뜁니다. 정해진 시간 안에 기준을 넘지 않으면 `-1`, 지표 조회에 실패하거나 부하를 생성한 워커가 제한 시간 내에 끝나지 않으면 `null`을 기록합니다. 둘 다 중앙값에서 제외하고 유효한 측정값이 지표별로 3건 미만이면 중앙값을 `null`로 남깁니다. 한 회차라도 끝나지 않으면 결과에 `complete: false`를 기록하고 실패로 종료합니다.
 
-## clone만 해도 바로 보기
+## 실험을 반복할 때 생긴 문제
 
-루트에 `viewer.html`을 넣어뒀어요. clone만 해도 브라우저로 바로 열 수 있습니다.
+이전 부하가 최근 2분의 집계에 남아 있으면 다음 회차가 시작하자마자 기준을 넘은 것으로 기록됩니다. 매회 부하를 중단한 뒤 기준선이 안정됐는지 확인하고 다음 회차를 시작합니다.
 
-```bash
-git clone git@github.com:sugowslt/kotlin-backend-observability-lab.git
-open kotlin-backend-observability-lab/viewer.html
-```
-
-## 트러블슈팅
-
-- Prometheus rules 미노출: compose 볼륨 마운트가 누락되어서 추가했어요.
-- histogram 미노출로 p95 query 실패: `http.server.requests` 히스토그램을 활성화하고 `histogram_quantile` 기반 p95로 변경했습니다.
-- 반복 드릴에서 TTD 0초 왜곡: 이전 run 윈도우 잔존 문제로, cooldown + baseline recovery 체크를 추가했어요.
-- drill 트래픽이 운영 경보 오염: `X-Traffic-Type`, `traffic_type` 라벨을 도입해서 해결했습니다.
+지표가 보이지 않을 때는 Prometheus 설정의 마운트 경로와 HTTP 요청 히스토그램을 확인합니다. 지연 p95 계산에는 히스토그램 버킷이 필요합니다. [경보 규칙 테스트](prometheus/alerts.test.yml)에서 수집 상태와 임계값 조건을 확인할 수 있습니다.
