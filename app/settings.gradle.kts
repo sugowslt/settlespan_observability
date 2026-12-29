@@ -1,1 +1,1 @@
-rootProject.name = "backend-observability-lab"
+rootProject.name = "settlespan_observability"

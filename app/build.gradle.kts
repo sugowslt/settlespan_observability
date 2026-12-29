@@ -7,7 +7,7 @@ plugins {
 
 group = "com.sugowslt"
 version = "0.0.1-SNAPSHOT"
-description = "backend-observability-lab"
+description = "settlespan_observability"
 
 java {
 	toolchain {

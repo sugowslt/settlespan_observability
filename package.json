@@ -1,5 +1,5 @@
 {
-  "name": "kotlin-backend-observability-lab",
+  "name": "settlespan_observability",
   "private": true,
   "scripts": {
     "dev": "node server.js viewer.html",

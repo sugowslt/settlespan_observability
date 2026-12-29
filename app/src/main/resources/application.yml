@@ -1,6 +1,6 @@
 spring:
   application:
-    name: backend-observability-lab
+    name: settlespan_observability
   lifecycle:
     timeout-per-shutdown-phase: ${SHUTDOWN_PHASE_TIMEOUT:20s}
   mvc:
