@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 160" width="900" height="160" role="img" aria-labelledby="title desc">
+  <title id="title">부하 시작부터 임계값까지</title>
+  <desc id="desc">3회 중앙값 · 경보 대기 시간 2분 제외. 지연 10.00초, 오류율 15.02초</desc>
+  <g font-family="system-ui, -apple-system, Segoe UI, Malgun Gothic, sans-serif">
+    <rect width="900" height="160" rx="14" fill="#EFFBF6"/>
+    <rect x="28" y="27" width="10" height="10" rx="2" fill="#10B981"/>
+    <text x="48" y="38" font-size="16" font-weight="700" fill="#006B50" text-anchor="start">OBSERVABILITY</text>
+    <text x="26" y="83" font-size="26" font-weight="700" fill="#101828" text-anchor="start">부하 시작부터 임계값까지</text>
+    <text x="27" y="123" font-size="17" font-weight="500" fill="#344357" text-anchor="start">3회 중앙값 · 경보 대기 시간 2분 제외</text>
+    <path d="M448 24V136" stroke="#C9F3E3" stroke-width="2"/>
+    <text x="474" y="66" font-size="16" font-weight="600" fill="#27354D" text-anchor="start">지연</text>
+    <rect x="567" y="54" width="210" height="12" rx="4" fill="#C9F3E3"/>
+    <rect x="567" y="54" width="116.67" height="12" rx="4" fill="#54BCA4"/>
+    <text x="872" y="66" font-size="18" font-weight="700" fill="#006B50" text-anchor="end">10.00초</text>
+    <text x="474" y="106" font-size="16" font-weight="600" fill="#27354D" text-anchor="start">오류율</text>
+    <rect x="567" y="94" width="210" height="12" rx="4" fill="#C9F3E3"/>
+    <rect x="567" y="94" width="175.23" height="12" rx="4" fill="#10B981"/>
+    <text x="872" y="106" font-size="18" font-weight="700" fill="#006B50" text-anchor="end">15.02초</text>
+  </g>
+</svg>
